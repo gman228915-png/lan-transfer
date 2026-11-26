@@ -23,6 +23,7 @@
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:fitsSystemWindows="true"
         android:orientation="vertical"
         android:padding="12dp">
 
@@ -59,7 +60,8 @@
                 android:layout_marginStart="8dp"
                 android:minWidth="0dp"
                 android:maxLines="1"
-                android:paddingHorizontal="6dp"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
                 android:text="@string/btn_background"
                 android:textColor="#5b8cff"
                 android:textSize="12sp" />
@@ -91,7 +93,8 @@
                 android:layout_height="40dp"
                 android:layout_weight="1"
                 android:background="#232a44"
-                android:paddingHorizontal="6dp"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
                 android:spinnerMode="dropdown" />
 
             <Button
@@ -101,7 +104,8 @@
                 android:layout_height="40dp"
                 android:minWidth="0dp"
                 android:maxLines="1"
-                android:paddingHorizontal="6dp"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
                 android:text="@string/btn_scan"
                 android:textColor="#5b8cff"
                 android:textSize="13sp"
@@ -153,6 +157,20 @@
                 android:textColor="#ffffff"
                 android:backgroundTint="#31d6b0"
                 android:layout_marginStart="8dp" />
+
+            <Button
+                android:id="@+id/btnUploadFolder"
+                style="?attr/borderlessButtonStyle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="0dp"
+                android:maxLines="1"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
+                android:text="@string/btn_upload_folder"
+                android:textColor="#31d6b0"
+                android:textSize="13sp"
+                android:layout_marginStart="4dp" />
         </LinearLayout>
 
         <!-- 辅助功能行：扫码 + 已下载 -->
@@ -234,7 +252,8 @@
             android:layout_weight="1"
             android:layout_marginStart="8dp"
             android:background="#232a44"
-            android:paddingHorizontal="6dp"
+            android:paddingStart="6dp"
+            android:paddingEnd="6dp"
             android:spinnerMode="dropdown" />
 
         <Button
@@ -245,7 +264,8 @@
             android:layout_marginStart="4dp"
             android:minWidth="0dp"
             android:maxLines="1"
-            android:paddingHorizontal="6dp"
+            android:paddingStart="6dp"
+            android:paddingEnd="6dp"
             android:text="@string/btn_new_space"
             android:textColor="#5b8cff"
             android:textSize="12sp" />

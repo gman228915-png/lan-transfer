@@ -34,7 +34,7 @@
   "btn_delete_selected": "Delete selected",
   "btn_refresh": "Refresh",
   "btn_open_recv_folder": "Open receive folder",
-  "recv_hint": "Files uploaded from the phone are saved here",
+  "recv_hint": "Only files received in this session",
   "recv_busy_hint": "Phone uploads land here automatically",
   "lbl_host": "Host name:",
   "lbl_ip": "LAN IP:",
@@ -147,5 +147,10 @@
   "space_manage_hint": "Manage folders on the desktop app.",
   "space_default_tag": "Default",
   "space_custom_hint": "Custom folder",
-  "space_label": "Folder"
+  "space_label": "Folder",
+  "space_pub_short": "Send",
+  "space_recv_short": "Receive",
+  "space_new_sub": "New under selected",
+  "space_form_new_sub": "New sub-folder",
+  "fld_space_parent": "Parent path (child folder is auto-created)"
 }

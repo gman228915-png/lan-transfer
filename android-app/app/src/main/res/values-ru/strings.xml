@@ -8,6 +8,7 @@
     <string name="hint_token">Код доступа (часть после ?k=)</string>
     <string name="btn_connect">Подключиться</string>
     <string name="btn_upload">Отправить файлы</string>
+    <string name="btn_upload_folder">Папка</string>
     <string name="btn_scan">Сканировать</string>
     <string name="btn_scanning">Сканирование…</string>
     <string name="btn_qrscan">QR-скан</string>
@@ -75,6 +76,9 @@
     <string name="upload_done_toast">Отправлено файлов: %1$d</string>
     <string name="upload_partial">Ошибок: %1$d из %2$d</string>
     <string name="upload_fail_msg">Ошибка отправки: %1$s\n\nУспешно %2$d из %3$d</string>
+    <string name="upload_queued">Добавлено ещё %1$d файлов в очередь</string>
+    <string name="pick_folder_empty">В выбранной папке нет файлов</string>
+    <string name="folder_found_toast">Найдено %1$d файлов, отправка…</string>
 
     <string name="download">Скачать</string>
     <string name="downloading_name">Скачивание: %1$s</string>

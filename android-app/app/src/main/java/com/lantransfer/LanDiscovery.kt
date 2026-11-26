@@ -28,10 +28,12 @@ class LanDiscovery(private val context: Context, private val port: Int = 8766) {
 
     suspend fun scan(timeoutMs: Long = 4000): List<DiscoveredService> =
         withContext(Dispatchers.IO) {
-            val lock = acquireMulticastLock()
-            val socket = DatagramSocket(null)
+            var lock: WifiManager.MulticastLock? = null
+            var socket: DatagramSocket? = null
             val found = LinkedHashMap<String, DiscoveredService>()
             try {
+                lock = acquireMulticastLock()
+                socket = DatagramSocket(null)
                 socket.reuseAddress = true
                 socket.broadcast = true
                 socket.soTimeout = 500
@@ -68,8 +70,10 @@ class LanDiscovery(private val context: Context, private val port: Int = 8766) {
                         // 忽略格式不对的广播
                     }
                 }
+            } catch (_: Exception) {
+                // 端口被占用、无网络等情况：扫描失败不影响启动与传输
             } finally {
-                runCatching { socket.close() }
+                runCatching { socket?.close() }
                 releaseMulticastLock(lock)
             }
             found.values.toList()

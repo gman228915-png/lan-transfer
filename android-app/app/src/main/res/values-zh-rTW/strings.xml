@@ -8,6 +8,7 @@
     <string name="hint_token">口令 token（?k= 後面的部分）</string>
     <string name="btn_connect">連線</string>
     <string name="btn_upload">上傳檔案</string>
+    <string name="btn_upload_folder">資料夾</string>
     <string name="btn_scan">掃描</string>
     <string name="btn_scanning">掃描中…</string>
     <string name="btn_qrscan">掃碼</string>
@@ -75,6 +76,9 @@
     <string name="upload_done_toast">已上傳 %1$d 個檔案</string>
     <string name="upload_partial">失敗 %1$d/%2$d 個</string>
     <string name="upload_fail_msg">上傳失敗：%1$s\n\n已成功 %2$d / %3$d 個</string>
+    <string name="upload_queued">已追加 %1$d 個檔案到上傳佇列</string>
+    <string name="pick_folder_empty">所選資料夾內沒有檔案</string>
+    <string name="folder_found_toast">找到 %1$d 個檔案，正在上傳…</string>
 
     <string name="download">下載</string>
     <string name="downloading_name">下載：%1$s</string>

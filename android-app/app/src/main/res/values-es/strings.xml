@@ -8,6 +8,7 @@
     <string name="hint_token">Código de acceso (la parte tras ?k=)</string>
     <string name="btn_connect">Conectar</string>
     <string name="btn_upload">Enviar archivos</string>
+    <string name="btn_upload_folder">Carpeta</string>
     <string name="btn_scan">Escanear</string>
     <string name="btn_scanning">Escaneando…</string>
     <string name="btn_qrscan">Escanear QR</string>
@@ -75,6 +76,9 @@
     <string name="upload_done_toast">Se enviaron %1$d archivos</string>
     <string name="upload_partial">Fallaron %1$d/%2$d</string>
     <string name="upload_fail_msg">Error al subir: %1$s\n\nCorrectos %2$d / %3$d</string>
+    <string name="upload_queued">Se añadieron %1$d archivos más a la cola</string>
+    <string name="pick_folder_empty">No se encontraron archivos en la carpeta seleccionada</string>
+    <string name="folder_found_toast">Encontrados %1$d archivos, enviando…</string>
 
     <string name="download">Descargar</string>
     <string name="downloading_name">Descargando: %1$s</string>

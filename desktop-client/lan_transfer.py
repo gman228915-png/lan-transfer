@@ -107,7 +107,7 @@ UPLOAD_SESSIONS = {}
 UPLOAD_SESSIONS_LOCK = threading.Lock()
 _cleanup_thread = None
 # 服务端同时处理的“上传写入”上限（一次性上传与分片 PUT 共用），超出返回 429
-UPLOAD_LIMIT = 4
+UPLOAD_LIMIT = 6
 UPLOAD_SLOTS = threading.BoundedSemaphore(UPLOAD_LIMIT)
 
 CERT_FILE = os.path.join(BASE_DIR, ".lan_transfer_cert.pem")
@@ -534,6 +534,20 @@ def create_space(name, path, mode="rw", description=""):
     load_spaces()
     log("  已新建分区: %s -> %s (%s)" % (name, real_path, _normalize_mode(mode)))
     return SPACES[name]
+
+
+def create_sub_space(parent_name, name, mode="rw", description=""):
+    """在某个已有分区目录下新建子分区。
+
+    分区的本质就是文件夹，所以子分区就是父分区目录里的一个同名子文件夹，
+    不用再让用户手动选路径。
+    """
+    parent = SPACES.get(str(parent_name or "").strip())
+    if parent is None:
+        raise SpaceError("父分区不存在：%s" % parent_name)
+    child = validate_space_name(name, existing=SPACES)
+    path = os.path.join(parent["path"], child)
+    return create_space(child, path, mode=mode, description=description)
 
 
 def update_space(old_name, name=None, path=None, mode=None, description=None):
@@ -1092,6 +1106,26 @@ def safe_name(raw: str) -> str:
         ext = ext[:20]
         name = stem[: MAX_NAME_LEN - len(ext)] + ext
     return name
+
+
+def safe_subdir(raw: str) -> str:
+    """把客户端传来的子目录路径清洗成安全的相对路径（允许 / 层级，但拒绝越界 / 空段 / 保留名）。"""
+    if not raw:
+        return ""
+    raw = raw.replace("\\", "/").strip("/")
+    segments = raw.split("/")
+    cleaned = []
+    blocked = {"", ".", "..", "$recycle.bin", "recycler", "system volume information"}
+    for seg in segments:
+        seg = INVALID_CHARS.sub("_", seg).strip().strip(".")
+        if not seg:
+            continue
+        if seg.lower() in blocked:
+            continue
+        if len(seg) > MAX_NAME_LEN:
+            seg = seg[:MAX_NAME_LEN]
+        cleaned.append(seg)
+    return "/".join(cleaned)
 
 
 def unique_name(name: str, base_dir=None) -> str:
@@ -1926,7 +1960,21 @@ h1{font-size:19px;margin:0 0 12px}p{color:#93a0c4;line-height:1.7;font-size:14px
             return
 
         dest_name = unique_name(name, space["path"])
-        dest_path = os.path.join(space["path"], dest_name)
+        dest_dir = space["path"]
+        # 子目录支持：客户端可选传 subdir，自动在空间下创建子目录
+        raw_subdir = query.get("subdir", [""])[0].strip()
+        subdir = safe_subdir(raw_subdir)
+        if subdir:
+            dest_dir = os.path.join(space["path"], subdir)
+            try:
+                os.makedirs(dest_dir, exist_ok=True)
+            except OSError as exc:
+                self._json({"error": "无法创建子目录 %s: %s" % (subdir, exc)}, 500)
+                UPLOAD_SLOTS.release()
+                return
+            # unique_name 要在子目录里查重
+            dest_name = unique_name(name, dest_dir)
+        dest_path = os.path.join(dest_dir, dest_name)
         tmp = None
         digest = hashlib.sha256()
         received = 0
@@ -2017,6 +2065,7 @@ h1{font-size:19px;margin:0 0 12px}p{color:#93a0c4;line-height:1.7;font-size:14px
             self._json({"error": "size 不合法"}, 400)
             return
         expect_sha = query.get("sha256", [""])[0].strip().lower()
+        subdir = safe_subdir(query.get("subdir", [""])[0])
 
         session_id = secrets.token_hex(9)
         tmp = session_temp_path(space_name, session_id)
@@ -2034,6 +2083,7 @@ h1{font-size:19px;margin:0 0 12px}p{color:#93a0c4;line-height:1.7;font-size:14px
             "size": total,
             "offset": 0,
             "sha256": expect_sha,
+            "subdir": subdir,
             "created": now,
             "updated": now,
             "chunks": 0,
@@ -2223,8 +2273,18 @@ h1{font-size:19px;margin:0 0 12px}p{color:#93a0c4;line-height:1.7;font-size:14px
                         "expected": expect_sha}, 422)
             return
 
-        dest_name = unique_name(session["name"], space["path"])
-        dest_path = os.path.join(space["path"], dest_name)
+        # 子目录支持：分片 commit 时同样按 session["subdir"] 拼路径
+        subdir = session.get("subdir", "")
+        dest_dir = space["path"]
+        if subdir:
+            dest_dir = os.path.join(space["path"], subdir)
+            try:
+                os.makedirs(dest_dir, exist_ok=True)
+            except OSError as exc:
+                self._json({"error": "无法创建子目录 %s: %s" % (subdir, exc)}, 500)
+                return
+        dest_name = unique_name(session["name"], dest_dir)
+        dest_path = os.path.join(dest_dir, dest_name)
         try:
             os.replace(tmp, dest_path)
         except OSError as exc:

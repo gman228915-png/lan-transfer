@@ -8,6 +8,7 @@
     <string name="hint_token">접근 코드 ( ?k= 뒤의 부분 )</string>
     <string name="btn_connect">연결</string>
     <string name="btn_upload">파일 보내기</string>
+    <string name="btn_upload_folder">폴더</string>
     <string name="btn_scan">스캔</string>
     <string name="btn_scanning">스캔 중…</string>
     <string name="btn_qrscan">QR 스캔</string>
@@ -75,6 +76,9 @@
     <string name="upload_done_toast">파일 %1$d개를 보냈습니다</string>
     <string name="upload_partial">실패 %1$d/%2$d개</string>
     <string name="upload_fail_msg">업로드 실패: %1$s\n\n성공 %2$d / %3$d개</string>
+    <string name="upload_queued">추가로 %1$d개를 큐에 넣었습니다</string>
+    <string name="pick_folder_empty">선택한 폴더에 파일이 없습니다</string>
+    <string name="folder_found_toast">%1$d개의 파일을 찾았습니다. 업로드 중…</string>
 
     <string name="download">다운로드</string>
     <string name="downloading_name">다운로드: %1$s</string>

@@ -56,7 +56,8 @@
         android:backgroundTint="#5b8cff"
         android:minWidth="0dp"
         android:maxLines="1"
-        android:paddingHorizontal="10dp"
+        android:paddingStart="10dp"
+        android:paddingEnd="10dp"
         android:layout_marginStart="6dp" />
 
     <Button
@@ -69,7 +70,8 @@
         android:backgroundTint="#ff6b6b"
         android:minWidth="0dp"
         android:maxLines="1"
-        android:paddingHorizontal="10dp"
+        android:paddingStart="10dp"
+        android:paddingEnd="10dp"
         android:layout_marginStart="4dp" />
 
 </LinearLayout>

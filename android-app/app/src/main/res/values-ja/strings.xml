@@ -8,6 +8,7 @@
     <string name="hint_token">アクセスコード（?k= の後ろの部分）</string>
     <string name="btn_connect">接続</string>
     <string name="btn_upload">ファイルを送信</string>
+    <string name="btn_upload_folder">フォルダ</string>
     <string name="btn_scan">スキャン</string>
     <string name="btn_scanning">スキャン中…</string>
     <string name="btn_qrscan">QR スキャン</string>
@@ -75,6 +76,9 @@
     <string name="upload_done_toast">%1$d 件のファイルを送信しました</string>
     <string name="upload_partial">失敗 %1$d/%2$d 件</string>
     <string name="upload_fail_msg">送信に失敗しました：%1$s\n\n成功 %2$d / %3$d 件</string>
+    <string name="upload_queued">さらに %1$d 件をキューに追加しました</string>
+    <string name="pick_folder_empty">選択したフォルダにはファイルがありません</string>
+    <string name="folder_found_toast">%1$d 件のファイルを見つけました。送信中…</string>
 
     <string name="download">ダウンロード</string>
     <string name="downloading_name">ダウンロード：%1$s</string>

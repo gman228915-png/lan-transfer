@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.View
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
@@ -30,6 +31,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.os.LocaleListCompat
 import androidx.core.content.FileProvider
+import androidx.documentfile.provider.DocumentFile
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.zxing.integration.android.IntentIntegrator
 import com.lantransfer.databinding.ActivityMainBinding
@@ -40,10 +42,16 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 
 class MainActivity : AppCompatActivity() {
+    companion object { private const val TAG = "LanTransfer/Main" }
 
     private lateinit var binding: ActivityMainBinding
     private var api: ApiClient? = null
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    // 必须带异常处理器：否则后台任何异常都会直接杀掉进程（表现为闪退）
+    private val scope = CoroutineScope(
+        Dispatchers.IO + SupervisorJob() + CoroutineExceptionHandler { _, t ->
+            Log.e(TAG, "后台任务异常", t)
+        }
+    )
     private lateinit var adapter: FileAdapter
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -65,7 +73,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 正在连接 / 上传 / 下载，防止重复操作 */
+    /** 是否有传输任务在进行（上传或下载）——防止中途切连接 / 重复下载；但上传中允许继续选文件追加 */
+    private val hasActiveTransfer: Boolean
+        get() = opRunning || uploadQueue.isNotEmpty() || activeUploadJobs.isNotEmpty()
     private var opRunning = false
     private var lastProgressAt = 0L
     private var lastRateAt = 0L
@@ -75,7 +85,10 @@ class MainActivity : AppCompatActivity() {
     private var currentSpace = ""
     private var currentSpaceReadOnly = false
     private var spaceList: List<SpaceInfo> = emptyList()
-    private val spaceNames = mutableListOf(getString(R.string.space_all))
+    // 注意：不能在字段初始化阶段调用 getString()。
+    // Activity 的字段初始化发生在构造函数里，此时 attach() 尚未执行、getResources() 为 null，
+    // 会抛 NullPointerException，且崩在 onCreate 之前，任何 try/catch 都拦不到。
+    private val spaceNames = mutableListOf<String>()
     private lateinit var spaceAdapter: ArrayAdapter<String>
 
     /** 局域网 UDP 自动发现的设备 */
@@ -85,8 +98,24 @@ class MainActivity : AppCompatActivity() {
     private var discovering = false
     private val discovery by lazy { LanDiscovery(this) }
 
-    /** 同时上传的文件数上限，避免一次选几十个把设备拖死 */
-    private val uploadConcurrency = 2
+    /** 同时上传的文件数上限（与服务端 UPLOAD_LIMIT=4 对齐） */
+    private val uploadConcurrency = 4
+
+    /** 上传队列：边传边选追加到这里；每个元素包含可选的子目录路径（用于文件夹上传） */
+    private data class UploadTask(val uri: Uri, val name: String, val size: Long,
+                                  val subdir: String = "", val space: String = "")
+
+    /** 队列 & 活跃任务；用线程安全容器，非挂起场景也能直接读 */
+    private val uploadQueue = java.util.Collections.synchronizedList(mutableListOf<UploadTask>())
+    private val activeUploadJobs = java.util.Collections.synchronizedSet(mutableSetOf<Job>())
+    private val pendingCount = AtomicLong(0L)     // 已入队但未完成的文件总数
+    private val doneCount = AtomicLong(0L)       // 已完成（成功+失败）的文件总数
+    private val failedList = java.util.Collections.synchronizedList(mutableListOf<Uri>())
+    private val totalBytesAll = AtomicLong(0L)   // 所有已入队文件的大小总和（累计）
+    private val sentBytesAll = AtomicLong(0L)    // 所有活跃任务累计已发送字节
+
+    /** 当前活跃上传的文件（用于状态栏显示，取第一个即可） */
+    @Volatile private var activeUploadingName: String = ""
 
     /** 下载到应用专属外部存储 —— 所有 Android 版本都无需任何权限就能读写 */
     private val downloadDir: File by lazy {
@@ -94,6 +123,24 @@ class MainActivity : AppCompatActivity() {
         getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
             ?: File(filesDir, "Download")
     }
+
+    /** 当前手机分区：downloadDir 下的子文件夹名，空串 = 默认目录 */
+    private var localSpace: String
+        get() = getSharedPreferences("lantransfer", MODE_PRIVATE).getString("local_space", "") ?: ""
+        set(value) = getSharedPreferences("lantransfer", MODE_PRIVATE).edit()
+            .putString("local_space", value).apply()
+
+    /** 下载实际保存目录 = 默认目录 / 当前手机分区 */
+    private fun currentDownloadDir(): File {
+        val base = downloadDir.apply { mkdirs() }
+        val s = localSpace
+        val dir = if (s.isEmpty()) base else File(base, s)
+        dir.mkdirs()
+        return dir
+    }
+
+    private fun localSpaceLabel(): String =
+        localSpace.ifEmpty { getString(R.string.local_space_default) }
 
     private val pickLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -106,12 +153,97 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             if (uris.isEmpty()) result.data?.data?.let { uris.add(it) }
-            if (uris.isNotEmpty()) uploadUris(uris)
+            if (uris.isNotEmpty()) {
+                val tasks = uris.map { UploadTask(it, getFileName(it) ?: "unknown", getFileSize(it)) }
+                chooseUploadSpace(tasks)
+            }
+        }
+    }
+
+    /** 选文件夹入口：返回 document tree root，我们递归遍历得到带相对路径的文件列表 */
+    private val pickFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { rootUri: Uri? ->
+        if (rootUri != null) {
+            try {
+                contentResolver.takePersistableUriPermission(
+                    rootUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: SecurityException) {}
+            scope.launch {
+                val tasks = collectFolderFiles(rootUri)
+                if (tasks.isEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MainActivity,
+                            getString(R.string.pick_folder_empty), Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MainActivity,
+                            getString(R.string.folder_found_toast, tasks.size), Toast.LENGTH_SHORT).show()
+                        chooseUploadSpace(tasks)
+                    }
+                }
+            }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // 一加/OxygenOS 某些机型在主题或 View 初始化时会炸，
+        // 把 onCreate 整体包一层，避免直接闪退；错误会显示在屏幕上
+        try {
+            realOnCreate(savedInstanceState)
+        } catch (t: Throwable) {
+            Log.e(TAG, "onCreate crashed", t)
+            showFatalError(t)
+        }
+    }
+
+    /** 致命错误兜底：不闪退，把栈显示在屏幕上让用户能反馈 */
+    private fun showFatalError(t: Throwable) {
+        val text = buildString {
+            append("LanTransfer 启动失败\n\n")
+            appendLine("机型：${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+            appendLine("系统：Android ${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT})")
+            appendLine("异常：${t.javaClass.simpleName}: ${t.message}")
+            appendLine()
+            append(Log.getStackTraceString(t))
+        }
+        setContentView(android.widget.TextView(this).apply {
+            setBackgroundColor(0xFF101427.toInt())
+            setTextColor(0xFFF5F5F5.toInt())
+            textSize = 11f
+            setPadding(32, 32, 32, 32)
+            setTextIsSelectable(true)
+            this.text = text
+        })
+    }
+
+    /**
+     * 上次若崩溃过，在界面就绪后提示。
+     * 必须放在 super.onCreate / setContentView 之后，否则 AlertDialog 拿不到窗口 token，
+     * 会在提示弹窗上二次崩溃，形成"每次打开都闪退"的死循环。
+     */
+    private fun showLastCrashIfAny() {
+        val sp = getSharedPreferences("lantransfer", MODE_PRIVATE)
+        if (!sp.getBoolean("has_crash", false)) return
+        val last = sp.getString("last_crash", "") ?: ""
+        sp.edit().putBoolean("has_crash", false).remove("last_crash").apply()
+        if (isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setTitle("上次启动崩溃")
+            .setMessage(last)
+            .setPositiveButton("知道了", null)
+            .setNeutralButton("复制错误") { _, _ ->
+                (getSystemService(CLIPBOARD_SERVICE) as? android.content.ClipboardManager)
+                    ?.setPrimaryClip(android.content.ClipData.newPlainText("crash", last))
+            }
+            .show()
+    }
+
+    private fun realOnCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 首次启动就准备好默认下载目录，新建分区时能有默认路径
+        downloadDir.mkdirs()
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
@@ -119,6 +251,8 @@ class MainActivity : AppCompatActivity() {
         binding.rvFiles.layoutManager = LinearLayoutManager(this)
         binding.rvFiles.adapter = adapter
 
+        spaceNames.clear()
+        spaceNames.add(getString(R.string.space_all))
         spaceAdapter = ArrayAdapter(this, R.layout.item_spinner, spaceNames)
         spaceAdapter.setDropDownViewResource(R.layout.item_spinner)
         binding.spSpace.adapter = spaceAdapter
@@ -149,6 +283,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnConnect.setOnClickListener { connect() }
         binding.btnUpload.setOnClickListener { pickFile() }
+        binding.btnUploadFolder.setOnClickListener { pickFolder() }
         binding.btnScan.setOnClickListener { scan() }
         binding.btnDiscover.setOnClickListener { startDiscovery(false) }
         binding.btnOpenDownloads.setOnClickListener { showDownloadOptions() }
@@ -171,6 +306,9 @@ class MainActivity : AppCompatActivity() {
 
         // 没有历史地址时，连上 Wi-Fi 后自动扫描局域网设备
         if (savedUrl.isEmpty()) startDiscovery(true)
+
+        // 上次崩溃摘要：等首帧渲染完成后再弹，确保窗口 token 已就绪
+        mainHandler.post { showLastCrashIfAny() }
     }
 
     // --------------------------------------------------------------------------- #
@@ -322,6 +460,7 @@ class MainActivity : AppCompatActivity() {
             .setPrompt(getString(R.string.scan_prompt))
             .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
             .setOrientationLocked(false)
+            .setCaptureActivity(QrScanActivity::class.java)
             .initiateScan()
     }
 
@@ -361,7 +500,7 @@ class MainActivity : AppCompatActivity() {
     // 连接
     // --------------------------------------------------------------------------- #
     private fun connect() {
-        if (opRunning) {
+        if (hasActiveTransfer) {
             Toast.makeText(this, getString(R.string.busy), Toast.LENGTH_SHORT).show()
             return
         }
@@ -390,12 +529,30 @@ class MainActivity : AppCompatActivity() {
         binding.tvStatus.text = getString(R.string.status_connecting)
 
         scope.launch {
-            val ok = api.testConnection()
+            var client = api
+            var activeUrl = url
+            var ok = client.testConnection()
+
+            // 兼容：电脑端以 --no-tls 明文启动时，https 会握手失败；自动回退 http 再试一次
+            if (!ok && !client.pinMismatch && !url.startsWith("http://", ignoreCase = true)) {
+                val plainUrl = url.replaceFirst(
+                    Regex("^https://", RegexOption.IGNORE_CASE), "http://")
+                if (plainUrl != url) {
+                    val plainClient = ApiClient(plainUrl, token, this@MainActivity)
+                    if (plainClient.testConnection()) {
+                        client = plainClient
+                        activeUrl = plainUrl
+                        ok = true
+                    }
+                }
+            }
+
             withContext(Dispatchers.Main) {
                 if (ok) {
-                    this@MainActivity.api = api
+                    this@MainActivity.api = client
                     getSharedPreferences("lantransfer", MODE_PRIVATE)
-                        .edit().putString("url", url).putString("token", token).apply()
+                        .edit().putString("url", activeUrl).putString("token", token).apply()
+                    binding.etUrl.setText(activeUrl)
                     binding.tvStatus.text = getString(R.string.status_connected)
                     currentSpace = ""
                     currentSpaceReadOnly = false
@@ -405,14 +562,14 @@ class MainActivity : AppCompatActivity() {
                     spaceAdapter.notifyDataSetChanged()
                     loadSpaces()
                 } else {
-                    val msg = api.lastError ?: getString(R.string.err_connect)
+                    val msg = client.lastError ?: getString(R.string.err_connect)
                     binding.tvStatus.text = getString(R.string.status_failed)
-                    if (api.pinMismatch) {
+                    if (client.pinMismatch) {
                         AlertDialog.Builder(this@MainActivity)
                             .setTitle(R.string.pin_title)
                             .setMessage(msg)
                             .setPositiveButton(R.string.pin_clear_reconnect) { _, _ ->
-                                api.resetPin()
+                                client.resetPin()
                                 connect()
                             }
                             .setNegativeButton(getString(R.string.cancel), null)
@@ -462,7 +619,7 @@ class MainActivity : AppCompatActivity() {
             currentSpace = space.name
             currentSpaceReadOnly = space.mode == "ro"
         }
-        binding.btnUpload.isEnabled = !currentSpaceReadOnly && !opRunning
+        binding.btnUpload.isEnabled = !currentSpaceReadOnly
         if (fromUser && currentSpaceReadOnly) {
             Toast.makeText(this, getString(R.string.space_readonly_toast, currentSpace), Toast.LENGTH_SHORT).show()
         }
@@ -472,66 +629,69 @@ class MainActivity : AppCompatActivity() {
     // --------------------------------------------------------------------------- #
     // 新建分区：目录建在电脑上，手机只把路径发给服务端（不使用 SAF 选手机目录）
     // --------------------------------------------------------------------------- #
+    /** 新建手机分区：分区就是手机里的文件夹，用来分类保存下载的文件，与电脑分区无关 */
     private fun showNewSpaceDialog() {
-        if (api == null) {
-            Toast.makeText(this, getString(R.string.err_no_server), Toast.LENGTH_SHORT).show()
-            return
+        downloadDir.mkdirs()
+        val input = EditText(this).apply {
+            hint = getString(R.string.hint_local_space_name)
         }
-        val view = layoutInflater.inflate(R.layout.dialog_new_space, null)
-        val etName = view.findViewById<EditText>(R.id.etSpaceName)
-        val etPath = view.findViewById<EditText>(R.id.etSpacePath)
-        val rgMode = view.findViewById<RadioGroup>(R.id.rgSpaceMode)
-        val etDesc = view.findViewById<EditText>(R.id.etSpaceDesc)
-        val tvError = view.findViewById<TextView>(R.id.tvSpaceError)
-        view.findViewById<Button>(R.id.btnBrowseSpace).setOnClickListener {
-            showBrowseDialog(etPath.text.toString().trim(), etPath)
+        val pathView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(0xFF93A0C4.toInt())
+            setTextIsSelectable(true)
         }
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.dlg_new_space_title)
-            .setView(view)
-            .setPositiveButton(R.string.btn_create, null)
-            .setNegativeButton(R.string.cancel, null)
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val name = etName.text.toString().trim()
-                val path = etPath.text.toString().trim()
-                val mode = if (rgMode.checkedRadioButtonId == R.id.rbSpaceReadOnly) "ro" else "rw"
-                submitNewSpace(dialog, name, path, mode, etDesc.text.toString().trim(), tvError)
+        fun refreshPath() {
+            val name = input.text.toString().trim()
+            // 未输入时显示默认路径，输入后显示将要创建的完整路径
+            pathView.text = if (name.isEmpty()) "${downloadDir.absolutePath}/"
+            else File(downloadDir, name).absolutePath
+        }
+        input.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                refreshPath()
             }
-        }
-        dialog.show()
-    }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+        refreshPath()
 
-    private fun submitNewSpace(dialog: AlertDialog, name: String, path: String,
-                               mode: String, description: String, tvError: TextView) {
-        val api = this.api ?: return
-        val positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-        positive.isEnabled = false
-        tvError.visibility = View.GONE
-        scope.launch {
-            val ok = api.createSpace(name, path, mode, description)
-            val error = api.lastError
-            withContext(Dispatchers.Main) {
-                positive.isEnabled = true
-                if (ok) {
-                    dialog.dismiss()
-                    Toast.makeText(this@MainActivity,
-                        getString(R.string.space_created, name), Toast.LENGTH_SHORT).show()
-                    currentSpace = name
-                    loadSpaces()
-                } else {
-                    // 服务端的中文原因原样展示（重名 / 系统目录 / 路径是文件 / 保留名等）
-                    val message = error ?: getString(R.string.space_create_failed)
-                    tvError.text = message
-                    tvError.visibility = View.VISIBLE
-                    if (message.contains("口令") || message.contains("unauthorized")) {
-                        showTokenGuide(dialog)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 20, 40, 10)
+            addView(input, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(pathView, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 16 })
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.dlg_new_local_space_title)
+            .setMessage(R.string.dlg_new_local_space_msg)
+            .setView(container)
+            .setPositiveButton(R.string.btn_create) { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isEmpty() || name.any { it in "\\/:*?\"<>|" }) {
+                    Toast.makeText(this, getString(R.string.local_space_invalid),
+                        Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val dir = File(downloadDir, name)
+                when {
+                    dir.exists() -> Toast.makeText(this,
+                        getString(R.string.local_space_exists), Toast.LENGTH_SHORT).show()
+                    dir.mkdirs() -> {
+                        localSpace = name
+                        Toast.makeText(this, getString(R.string.local_space_created, name),
+                            Toast.LENGTH_SHORT).show()
                     }
+                    else -> Toast.makeText(this, getString(R.string.space_create_failed),
+                        Toast.LENGTH_SHORT).show()
                 }
             }
-        }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     /** 没有全局口令时：明确提示，并给出填写口令的入口。 */
@@ -649,18 +809,27 @@ class MainActivity : AppCompatActivity() {
         return parent.trimEnd('\\', '/') + sep + name
     }
 
+    @Volatile private var refreshing = false
+
     private fun refreshFiles() {
         val api = api ?: return
+        // 上一次刷新还没回来就跳过，避免定时刷新堆积请求
+        if (refreshing) return
+        refreshing = true
         val space = currentSpace
         scope.launch {
-            val list = api.listFiles(space.ifEmpty { null })
-            withContext(Dispatchers.Main) {
-                adapter.update(list)
-                binding.tvInfo.text = getString(R.string.files_info, space.ifEmpty { getString(R.string.space_all) }, list.size)
-                binding.tvEmpty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
-                if (list.isEmpty() && api.lastError != null) {
-                    binding.tvStatus.text = api.lastError
+            try {
+                val list = api.listFiles(space.ifEmpty { null })
+                withContext(Dispatchers.Main) {
+                    adapter.update(list)
+                    binding.tvInfo.text = getString(R.string.files_info, space.ifEmpty { getString(R.string.space_all) }, list.size)
+                    binding.tvEmpty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+                    if (list.isEmpty() && api.lastError != null) {
+                        binding.tvStatus.text = api.lastError
+                    }
                 }
+            } finally {
+                refreshing = false
             }
         }
     }
@@ -671,10 +840,6 @@ class MainActivity : AppCompatActivity() {
     private fun pickFile() {
         api ?: run {
             Toast.makeText(this, getString(R.string.err_no_server), Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (opRunning) {
-            Toast.makeText(this, getString(R.string.busy), Toast.LENGTH_SHORT).show()
             return
         }
         if (currentSpaceReadOnly) {
@@ -690,85 +855,234 @@ class MainActivity : AppCompatActivity() {
         pickLauncher.launch(Intent.createChooser(intent, getString(R.string.pick_files_title)))
     }
 
-    private data class UploadItem(val uri: Uri, val name: String, val size: Long)
+    private fun pickFolder() {
+        api ?: run {
+            Toast.makeText(this, getString(R.string.err_no_server), Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (currentSpaceReadOnly) {
+            Toast.makeText(this, getString(R.string.space_readonly_toast, currentSpace),
+                Toast.LENGTH_SHORT).show()
+            return
+        }
+        pickFolderLauncher.launch(null)
+    }
 
-    private fun uploadUris(uris: List<Uri>) {
+    /** 上传前选择「发送到哪个电脑分区」，默认选中当前浏览分区；只读分区不出现在选项里 */
+    private fun chooseUploadSpace(tasks: List<UploadTask>) {
+        if (api == null) {
+            Toast.makeText(this, getString(R.string.err_no_server), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val writable = spaceList.filter { it.mode != "ro" }
+        if (spaceList.isNotEmpty() && writable.isEmpty()) {
+            Toast.makeText(this, getString(R.string.no_writable_space), Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (writable.isEmpty()) {
+            // 旧服务端没有分区概念，按当前空间直接上传
+            enqueueUploadTasks(tasks, currentSpace)
+            return
+        }
+        val names = writable.map { it.name }.toTypedArray()
+        var checked = writable.indexOfFirst { it.name == currentSpace }
+        if (checked < 0) checked = 0
+        AlertDialog.Builder(this)
+            .setTitle(R.string.upload_space_title)
+            .setSingleChoiceItems(names, checked) { _, which -> checked = which }
+            .setPositiveButton(R.string.btn_upload) { _, _ ->
+                enqueueUploadTasks(tasks, writable[checked].name)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    /** 队列核心入口：把一批 UploadTask 入队，自动开始 drain 并发上传 */
+    private fun enqueueUploadTasks(newTasks: List<UploadTask>, targetSpace: String = "") {
         val api = api ?: run {
             Toast.makeText(this, getString(R.string.err_no_server), Toast.LENGTH_SHORT).show()
             return
         }
-        if (opRunning) {
+
+        val valid = newTasks.filter { it.size > 0 }.map { it.copy(space = targetSpace) }
+        if (valid.isEmpty()) {
             Toast.makeText(this, getString(R.string.busy), Toast.LENGTH_SHORT).show()
             return
         }
 
-        val items = uris.map {
-            UploadItem(it, getFileName(it) ?: "unknown", getFileSize(it))
-        }
-        val totalBytes = items.sumOf { max(it.size, 0L) }
+        val firstBatch = pendingCount.get() == 0L
 
         scope.launch {
-            withContext(Dispatchers.Main) {
-                opRunning = true
-                showProgress(true)
-                binding.btnUpload.isEnabled = false
+            for (task in valid) {
+                uploadQueue.add(task)
+                pendingCount.incrementAndGet()
+                totalBytesAll.addAndGet(max(task.size, 0L))
             }
 
-            val failed = java.util.Collections.synchronizedList(mutableListOf<Uri>())
-            val sent = AtomicLong(0)
-            var uploaded = 0
-            val space = currentSpace.takeIf { it.isNotEmpty() }
+            if (firstBatch) {
+                withContext(Dispatchers.Main) {
+                    showProgress(true)
+                    binding.btnUpload.isEnabled = !currentSpaceReadOnly
+                }
+            } else {
+                Toast.makeText(this@MainActivity,
+                    getString(R.string.upload_queued, valid.size), Toast.LENGTH_SHORT).show()
+            }
 
-            // 每批最多 uploadConcurrency 个，避免一次选几十个文件拖死设备
-            for (batch in items.chunked(uploadConcurrency)) {
-                val jobs = batch.map { item ->
-                    async {
-                        if (item.size <= 0) {
-                            failed.add(item.uri)
-                            return@async
-                        }
-                        withContext(Dispatchers.Main) {
-                            binding.tvStatus.text = getString(R.string.uploading_name, item.name)
-                        }
-                        var last = 0L
-                        var ok = false
-                        try {
-                            contentResolver.openInputStream(item.uri)?.use { input ->
-                                ok = api.uploadFile(item.name, input, item.size, space) { done, _ ->
-                                    val delta = done - last
-                                    last = done
-                                    updateProgress(sent.addAndGet(delta), totalBytes,
-                                        getString(R.string.upload_progress, uploaded, items.size))
-                                }
-                            }
-                        } catch (e: Exception) {
-                            ok = false
-                        }
-                        if (ok) uploaded++ else failed.add(item.uri)
+            drainUploadQueue(api)
+        }
+    }
+
+    /**
+     * 递归遍历 SAF 选择的文件夹，返回带相对路径的文件列表。
+     * root 本身的名字作为 subdir 前缀，让整个文件夹上传后在电脑端保持子目录结构。
+     */
+    private suspend fun collectFolderFiles(rootUri: Uri): List<UploadTask> = withContext(Dispatchers.IO) {
+        val root = DocumentFile.fromTreeUri(this@MainActivity, rootUri)
+            ?: return@withContext emptyList()
+        val rootName = root.name.orEmpty()
+        val result = mutableListOf<UploadTask>()
+        fun walk(df: DocumentFile, relPathFromRoot: String) {
+            df.listFiles().forEach { child ->
+                val childName = child.name ?: return@forEach
+                val childRel = if (relPathFromRoot.isBlank()) childName
+                else "$relPathFromRoot/$childName"
+                if (child.isDirectory) {
+                    walk(child, childRel)
+                } else if (child.isFile) {
+                    val size = child.length()
+                    if (size > 0) {
+                        val dirPart = childRel.substringBeforeLast('/')
+                        val subdir = if (rootName.isNotBlank()) {
+                            if (dirPart.isBlank()) rootName else "$rootName/$dirPart"
+                        } else dirPart
+                        result.add(UploadTask(child.uri!!, childName, size, subdir))
                     }
                 }
-                jobs.awaitAll()
+            }
+        }
+        walk(root, "")
+        result
+    }
+
+    /** 从队列里取任务启动，直到活跃数达到 uploadConcurrency；任务完成时也会回调此函数补位 */
+    private suspend fun drainUploadQueue(api: ApiClient) {
+        while (true) {
+            val task = if (activeUploadJobs.size >= uploadConcurrency) null
+            else uploadQueue.removeFirstOrNull()
+            if (task == null) break
+
+            val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                runUploadTask(api, task, task.space.takeIf { it.isNotEmpty() })
+            }
+            activeUploadJobs.add(job)
+            job.invokeOnCompletion {
+                activeUploadJobs.remove(job)
+                scope.launch { drainUploadQueue(api) }
+            }
+        }
+
+        if (uploadQueue.isEmpty() && activeUploadJobs.isEmpty()) {
+            finishUploadBatch(api)
+        }
+    }
+
+    private suspend fun runUploadTask(api: ApiClient, task: UploadTask, space: String?) {
+        var lastSentLocal = 0L  // 当前这个任务已发送字节
+        try {
+            activeUploadingName = task.name
+            withContext(Dispatchers.Main) {
+                binding.tvStatus.text = getString(R.string.uploading_name, task.name)
             }
 
-            withContext(Dispatchers.Main) {
-                opRunning = false
-                binding.btnUpload.isEnabled = !currentSpaceReadOnly
-                binding.progressBar.progress = if (failed.isEmpty()) 100 else {
-                    binding.progressBar.progress
+            contentResolver.openInputStream(task.uri)?.use { input ->
+                val ok = api.uploadFileSmart(task.name, input, task.size, space,
+                    task.subdir.ifBlank { null }) { done, _ ->
+                    val delta = done - lastSentLocal
+                    lastSentLocal = done
+                    sentBytesAll.addAndGet(delta)
+                    updateOverallProgress()
                 }
-                if (failed.isEmpty()) {
-                    binding.tvStatus.text = getString(R.string.upload_done)
-                    Toast.makeText(this@MainActivity,
-                        getString(R.string.upload_done_toast, items.size), Toast.LENGTH_SHORT).show()
+                if (ok) {
+                    // 每个文件传完立即刷新文件列表，让用户立刻看到刚传好的文件
                     refreshFiles()
-                    hideProgressLater()
                 } else {
-                    val msg = api.lastError ?: getString(R.string.err_network)
-                    binding.tvStatus.text = getString(R.string.upload_partial, failed.size, items.size)
-                    showProgress(false)
-                    askRetry(getString(R.string.upload_fail_msg, msg, items.size - failed.size, items.size)) {
-                        uploadUris(failed.toList())
-                    }
+                    failedList.add(task.uri)
+                }
+            } ?: run {
+                api.lastError = "无法打开文件"
+                failedList.add(task.uri)
+            }
+        } catch (e: Exception) {
+            failedList.add(task.uri)
+            api.lastError = e.message
+        } finally {
+            doneCount.incrementAndGet()
+            pendingCount.decrementAndGet()
+            updateOverallProgress()
+        }
+    }
+
+    private var lastOverallProgressAt = 0L
+
+    private fun updateOverallProgress() {
+        val total = totalBytesAll.get()
+        val done = sentBytesAll.get()
+        val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else 0
+        val pending = pendingCount.get()
+        val doneCnt = doneCount.get()
+        val active = activeUploadJobs.size
+        val now = System.currentTimeMillis()
+        val label = if (pending > 0 || active > 0) {
+            getString(R.string.upload_progress, doneCnt, doneCnt + pending + active)
+        } else {
+            getString(R.string.upload_done)
+        }
+        // 节流：每 200ms 最多刷新一次（但最后完成时立即刷）
+        if (now - lastOverallProgressAt < 200 && pending > 0) return
+        lastOverallProgressAt = now
+        runOnUiThread {
+            binding.progressBar.visibility = View.VISIBLE
+            binding.progressBar.progress = pct
+            val activePart = if (activeUploadingName.isNotBlank()) " · ${activeUploadingName}" else ""
+            binding.tvStatus.text = "$label  $pct%${FileItem.formatSize(done)}/${FileItem.formatSize(total)}$activePart"
+        }
+    }
+
+    private suspend fun finishUploadBatch(api: ApiClient) {
+        val totalQueued = doneCount.get()
+        val failed = failedList.size
+        val succeeded = totalQueued - failed
+
+        withContext(Dispatchers.Main) {
+            showProgress(false)
+            binding.btnUpload.isEnabled = !currentSpaceReadOnly
+
+            // 重置状态
+            uploadQueue.clear()
+            activeUploadJobs.clear()
+            pendingCount.set(0L)
+            doneCount.set(0L)
+            totalBytesAll.set(0L)
+            sentBytesAll.set(0L)
+            activeUploadingName = ""
+
+            if (failed == 0) {
+                binding.progressBar.progress = 100
+                binding.tvStatus.text = getString(R.string.upload_done)
+                Toast.makeText(this@MainActivity,
+                    getString(R.string.upload_done_toast, succeeded), Toast.LENGTH_SHORT).show()
+                refreshFiles()
+                hideProgressLater()
+            } else {
+                val msg = api.lastError ?: getString(R.string.err_network)
+                binding.tvStatus.text = getString(R.string.upload_partial, failed, totalQueued)
+                askRetry(getString(R.string.upload_fail_msg, msg, succeeded, totalQueued)) {
+                    val retryUris = failedList.toList()
+                    failedList.clear()
+                    chooseUploadSpace(retryUris.map { uri ->
+                        UploadTask(uri, getFileName(uri) ?: "unknown", getFileSize(uri))
+                    })
                 }
             }
         }
@@ -810,7 +1124,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         downloadDir.mkdirs()
-        // 重试时复用同一个 dest，.part 文件才能被 Range 续传
+        // 重试时复用同一个 dest，.part 文件才能被 Range 续传；保存到当前手机分区
         val dest = destOverride ?: uniqueLocalFile(sanitizeFileName(f.name))
         val space = f.space.ifEmpty { currentSpace }
 
@@ -830,7 +1144,7 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 opRunning = false
                 if (ok) {
-                    binding.tvStatus.text = getString(R.string.download_saved, "${downloadDir.name}/${dest.name}")
+                    binding.tvStatus.text = getString(R.string.download_saved, "${localSpaceLabel()}/${dest.name}")
                     binding.progressBar.progress = 100
                     Toast.makeText(this@MainActivity, getString(R.string.download_done), Toast.LENGTH_SHORT).show()
                     hideProgressLater()
@@ -887,14 +1201,15 @@ class MainActivity : AppCompatActivity() {
     private fun showProgress(show: Boolean) {
         binding.progressBar.visibility = if (show) View.VISIBLE else View.GONE
         if (!show) binding.progressBar.progress = 0
-        binding.btnConnect.isEnabled = !show
-        binding.btnScan.isEnabled = !show
-        binding.btnUpload.isEnabled = !show && !currentSpaceReadOnly
+        // 传输中禁用连接/扫描按钮，但上传按钮保持可用（允许继续选文件）
+        val busy = show || hasActiveTransfer
+        binding.btnConnect.isEnabled = !busy
+        binding.btnScan.isEnabled = !busy
     }
 
     private fun hideProgressLater() {
         mainHandler.postDelayed({
-            if (!opRunning) showProgress(false)
+            if (!hasActiveTransfer) showProgress(false)
         }, 1200)
     }
 
@@ -908,16 +1223,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun uniqueLocalFile(name: String): File {
-        var candidate = File(downloadDir, name)
+        val dir = currentDownloadDir()
+        var candidate = File(dir, name)
         if (!candidate.exists()) return candidate
         val dot = name.lastIndexOf('.')
         val stem = if (dot > 0) name.substring(0, dot) else name
         val ext = if (dot > 0) name.substring(dot) else ""
         for (i in 1..999) {
-            candidate = File(downloadDir, "$stem ($i)$ext")
+            candidate = File(dir, "$stem ($i)$ext")
             if (!candidate.exists()) return candidate
         }
-        return File(downloadDir, "$stem-${System.currentTimeMillis()}$ext")
+        return File(dir, "$stem-${System.currentTimeMillis()}$ext")
     }
 
     private fun sanitizeFileName(name: String): String {
@@ -967,14 +1283,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showDownloadOptions() {
-        downloadDir.mkdirs()
-        val files = (downloadDir.listFiles()?.filter { it.isFile } ?: emptyList())
+        val dir = currentDownloadDir()
+        val files = (dir.listFiles()?.filter { it.isFile } ?: emptyList())
             .sortedByDescending { it.lastModified() }
+        val title = getString(R.string.downloads_dir_title, localSpaceLabel())
 
         if (files.isEmpty()) {
             AlertDialog.Builder(this)
-                .setTitle(R.string.downloads_title)
+                .setTitle(title)
                 .setMessage(R.string.downloads_empty)
+                .setNeutralButton(R.string.local_space_switch) { _, _ -> chooseLocalSpace() }
                 .setPositiveButton(getString(R.string.close), null)
                 .show()
             return
@@ -982,10 +1300,34 @@ class MainActivity : AppCompatActivity() {
 
         val names = files.map { "${it.name}  (${FileItem.formatSize(it.length())})" }.toTypedArray()
         AlertDialog.Builder(this)
-            .setTitle(getString(R.string.downloads_count, files.size))
+            .setTitle("$title (${files.size})")
             .setItems(names) { _, idx -> showFileActions(files[idx]) }
             .setPositiveButton(R.string.share_all) { _, _ -> shareAllFiles(files) }
+            .setNeutralButton(R.string.local_space_switch) { _, _ -> chooseLocalSpace() }
             .setNegativeButton(getString(R.string.close), null)
+            .show()
+    }
+
+    /** 切换手机分区：已下载列表按分区查看，后续下载也保存到该分区 */
+    private fun chooseLocalSpace() {
+        downloadDir.mkdirs()
+        val subs = (downloadDir.listFiles()?.filter { it.isDirectory } ?: emptyList())
+            .map { it.name }.sorted()
+        val labels = mutableListOf(getString(R.string.local_space_default))
+        labels.addAll(subs)
+        val values = mutableListOf("")
+        values.addAll(subs)
+        var checked = values.indexOf(localSpace).let { if (it >= 0) it else 0 }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.local_space_switch)
+            .setSingleChoiceItems(labels.toTypedArray(), checked) { _, which -> checked = which }
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                localSpace = values[checked]
+                Toast.makeText(this, getString(R.string.download_save_toast, localSpaceLabel()),
+                    Toast.LENGTH_SHORT).show()
+                showDownloadOptions()
+            }
+            .setNegativeButton(R.string.cancel, null)
             .show()
     }
 
@@ -1186,6 +1528,27 @@ class MainActivity : AppCompatActivity() {
                 it.statSize
             } ?: -1
         } catch (e: Exception) { -1 }
+    }
+
+    /** 每 5 秒自动刷新一次电脑端目录；传输中跳过，避免干扰进度显示 */
+    private val autoRefreshTask = object : Runnable {
+        override fun run() {
+            if (api != null && !hasActiveTransfer) refreshFiles()
+            mainHandler.postDelayed(this, 5000)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 每次进入（含切回前台）都刷新一次目录，并启动定时刷新
+        if (api != null) refreshFiles()
+        mainHandler.removeCallbacks(autoRefreshTask)
+        mainHandler.postDelayed(autoRefreshTask, 5000)
+    }
+
+    override fun onPause() {
+        mainHandler.removeCallbacks(autoRefreshTask)
+        super.onPause()
     }
 
     override fun onDestroy() {

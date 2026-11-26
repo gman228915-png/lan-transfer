@@ -8,6 +8,7 @@
     <string name="hint_token">口令 token（?k= 后面的部分）</string>
     <string name="btn_connect">连接</string>
     <string name="btn_upload">上传文件</string>
+    <string name="btn_upload_folder">文件夹</string>
     <string name="btn_scan">扫描</string>
     <string name="btn_scanning">扫描中…</string>
     <string name="btn_qrscan">扫码</string>
@@ -75,6 +76,9 @@
     <string name="upload_done_toast">已上传 %1$d 个文件</string>
     <string name="upload_partial">失败 %1$d/%2$d 个</string>
     <string name="upload_fail_msg">上传失败：%1$s\n\n已成功 %2$d / %3$d 个</string>
+    <string name="upload_queued">已追加 %1$d 个文件到上传队列</string>
+    <string name="pick_folder_empty">所选文件夹内没有文件</string>
+    <string name="folder_found_toast">找到 %1$d 个文件，正在上传…</string>
 
     <string name="download">下载</string>
     <string name="downloading_name">下载：%1$s</string>
@@ -140,4 +144,16 @@
     <string name="browse_truncated">%1$d 个子文件夹（最多显示 500 条） · 当前目录%2$s</string>
     <string name="browse_dir_rw">%1$s（可写）</string>
     <string name="browse_dir_ro">%1$s（只读）</string>
+    <string name="dlg_new_local_space_title">新建手机分区</string>
+    <string name="dlg_new_local_space_msg">手机分区就是手机里的文件夹，用来分类保存下载的文件，不会在电脑上创建目录。</string>
+    <string name="hint_local_space_name">分区名称（文件夹名）</string>
+    <string name="local_space_invalid">名称不能为空，也不能包含 \\ / : * ? 等特殊字符</string>
+    <string name="local_space_exists">该分区已存在</string>
+    <string name="local_space_created">已创建手机分区：%1$s</string>
+    <string name="local_space_default">默认目录</string>
+    <string name="local_space_switch">切换分区</string>
+    <string name="downloads_dir_title">已下载 · %1$s</string>
+    <string name="download_save_toast">后续下载将保存到：%1$s</string>
+    <string name="upload_space_title">发送到电脑分区</string>
+    <string name="no_writable_space">没有可上传的电脑分区</string>
 </resources>

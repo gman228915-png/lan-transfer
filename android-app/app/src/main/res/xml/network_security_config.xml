@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  局域网互传：允许明文 HTTP（服务端 no-tls 明文模式），
+  并信任系统与用户安装的证书；HTTPS 场景仍由 ApiClient 的 TOFU 指纹固定校验兜底。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
