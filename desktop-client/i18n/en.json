@@ -150,6 +150,13 @@
   "space_label": "Folder",
   "space_pub_short": "Send",
   "space_recv_short": "Receive",
+  "queue_title": "Transfer queue",
+  "queue_col_time": "Time",
+  "queue_col_dir": "Dir",
+  "queue_col_name": "File",
+  "queue_col_size": "Size",
+  "queue_send": "Send",
+  "queue_recv": "Recv",
   "space_new_sub": "New under selected",
   "space_form_new_sub": "New sub-folder",
   "fld_space_parent": "Parent path (child folder is auto-created)"

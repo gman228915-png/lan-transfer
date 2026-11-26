@@ -150,6 +150,13 @@
   "space_label": "分区",
   "space_pub_short": "发送",
   "space_recv_short": "接收",
+  "queue_title": "传输队列",
+  "queue_col_time": "时间",
+  "queue_col_dir": "方向",
+  "queue_col_name": "文件",
+  "queue_col_size": "大小",
+  "queue_send": "发送",
+  "queue_recv": "接收",
   "space_new_sub": "在当前分区下新建",
   "space_form_new_sub": "新建子分区",
   "fld_space_parent": "父分区路径（子分区 = 自动创建的同名文件夹）"

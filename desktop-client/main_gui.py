@@ -330,8 +330,7 @@ class LanTransferApp:
         self.top_opacity_label.pack(side="left", padx=(2, 0))
         self.op_scale.set(int(self._card_opacity))
 
-        # ---------------- 分区控制条（独立一个框，放在发布 / 接收卡片上方） ----------------
-        # 下拉弹出列表的配色：不指定时某些主题会白底白字，分区名看不见
+        # ---------------- 版型 C：左侧分区树 + 底部传输队列 ----------------
         for opt, val in (("Background", PANEL), ("Foreground", TEXT),
                          ("selectBackground", "#5b8cff"), ("selectForeground", "#ffffff")):
             self.root.option_add("*TCombobox*Listbox*%s" % opt, val)
@@ -340,22 +339,45 @@ class LanTransferApp:
         self._space_win = self.canvas.create_window(0, 0, window=self.space_bar, anchor="nw")
 
         self.recv_space_var = tk.StringVar()
+        self._space_tree_names = []
+        self._space_tree_syncing = False
 
-        tk.Label(self.space_bar, text=tr.t("space_recv_short"), bg=PANEL, fg=TEXT_SOFT,
-                 font=("Segoe UI", 9)).pack(side="left", padx=(12, 0))
-        self.recv_space_combo = ttk.Combobox(self.space_bar, textvariable=self.recv_space_var,
-                                             state="readonly", width=12,
-                                             font=("Segoe UI", 9))
-        self.recv_space_combo.pack(side="left", padx=(6, 0))
-        self.recv_space_combo.bind("<<ComboboxSelected>>",
-                                   lambda _e: self._on_space_change("recv"))
+        tk.Label(self.space_bar, text=tr.t("space_label"), bg=PANEL, fg=TEXT_SOFT,
+                 font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=12, pady=(10, 4))
+        self.space_listbox = tk.Listbox(
+            self.space_bar, bg=PANEL_ALT, fg=TEXT, selectbackground="#5b8cff",
+            selectforeground="#ffffff", relief="flat", highlightthickness=0,
+            activestyle="none", font=("Segoe UI", 10), exportselection=False)
+        self.space_listbox.pack(fill="both", expand=True, padx=12)
+        self.space_listbox.bind("<<ListboxSelect>>", self._on_space_tree_select)
 
-        self.btn_spaces = self._make_btn(self.space_bar, tr.t("btn_spaces"),
+        space_btns = tk.Frame(self.space_bar, bg=PANEL)
+        space_btns.pack(fill="x", padx=12, pady=8)
+        self._make_btn(space_btns, tr.t("space_new"), self._new_space, small=True).pack(side="left")
+        self.btn_spaces = self._make_btn(space_btns, tr.t("btn_spaces"),
                                          self._open_spaces_dialog, small=True)
-        self.btn_spaces.pack(side="right", padx=(8, 12))
+        self.btn_spaces.pack(side="left", padx=(6, 0))
         self.recv_space_hint = tk.Label(self.space_bar, text="", bg=PANEL, fg=MUTED,
-                                        font=("Segoe UI", 8), anchor="e")
-        self.recv_space_hint.pack(side="right", padx=(0, 8))
+                                        font=("Segoe UI", 8), anchor="w")
+        self.recv_space_hint.pack(fill="x", padx=12, pady=(0, 6))
+
+        # ---------------- 底部：传输队列（整宽常驻） ----------------
+        self.queue_panel = tk.Frame(self.canvas, bg=PANEL)
+        self._queue_win = self.canvas.create_window(0, 0, window=self.queue_panel, anchor="nw")
+        tk.Label(self.queue_panel, text=tr.t("queue_title"), bg=PANEL, fg=TEXT_SOFT,
+                 font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=12, pady=(8, 2))
+        self.queue_tree = ttk.Treeview(self.queue_panel, style="Pub.Treeview",
+                                       columns=("time", "dir", "name", "size"),
+                                       show="headings", height=3)
+        for col, text, w, anchor in (("time", tr.t("queue_col_time"), 70, "center"),
+                                     ("dir", tr.t("queue_col_dir"), 60, "center"),
+                                     ("name", tr.t("queue_col_name"), 420, "w"),
+                                     ("size", tr.t("queue_col_size"), 90, "e")):
+            self.queue_tree.heading(col, text=text)
+            self.queue_tree.column(col, width=w, anchor=anchor, stretch=(col == "name"))
+        self.queue_tree.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        self._transfer_log = []
+        self._seen_recv = set()
 
         # ---------------- 四张卡片（直接浮在画布上，靠 _layout 定位） ----------------
         self.info_card, info_body = self._create_card("info")
@@ -761,17 +783,19 @@ class LanTransferApp:
             return
 
         margin, gap, header_h, top = 20, 14, 58, 12
-        left_w = max(340, min(400, int(width * 0.33)))
+        # 版型 C：左侧分区树 + 服务信息，右侧文件表，底部整宽传输队列
+        left_w = max(240, min(300, int(width * 0.26)))
         right_w = width - margin * 2 - gap - left_w
         if right_w < 430:
             right_w = 430
-            left_w = max(300, width - margin * 2 - gap - right_w)
+            left_w = max(240, width - margin * 2 - gap - right_w)
 
         content_top = top + header_h + gap
-        space_h = 46
-        avail = height - content_top - 14
-        # 右列顶部要给分区控制条留位置
-        avail_right = avail - space_h - gap
+        space_h = 190      # 分区树面板
+        queue_h = 128      # 底部传输队列
+        avail = height - content_top - queue_h - gap - 14   # 中间区高度
+        # 左列：分区树之下留给服务信息 / 二维码
+        avail_left = avail - space_h - gap
 
         # 长语言（英/俄/西）文案更长，窄窗口下先隐藏副标题，给按钮和滑块留空间
         if self._tagline is not None:
@@ -802,7 +826,8 @@ class LanTransferApp:
 
         self.canvas.itemconfigure(self._wins["info"], width=left_w)
         self.canvas.itemconfigure(self._wins["qr"], width=left_w)
-        self.canvas.itemconfigure(self._space_win, width=right_w, height=space_h)
+        self.canvas.itemconfigure(self._space_win, width=left_w, height=space_h)
+        self.canvas.itemconfigure(self._queue_win, width=width - margin * 2, height=queue_h)
         self.canvas.itemconfigure(self._wins["pub"], width=right_w)
         self.canvas.itemconfigure(self._wins["recv"], width=right_w)
         self.root.update_idletasks()
@@ -827,11 +852,11 @@ class LanTransferApp:
             self.root.update_idletasks()
             req = {key: self._cards[key]["card"].winfo_reqheight()
                    for key in CARD_KEYS}
-            info_min = min(req["info"], max(260, avail - gap - 145))
+            info_min = min(req["info"], max(200, avail_left - gap - 145))
             info_h, qr_h = self._distribute_height(
-                avail, gap, "info", "qr", req, {"info": info_min, "qr": 145})
+                avail_left, gap, "info", "qr", req, {"info": info_min, "qr": 145})
             pub_h, recv_h = self._distribute_height(
-                avail_right, gap, "pub", "recv", req, {"pub": 200, "recv": 150})
+                avail, gap, "pub", "recv", req, {"pub": 200, "recv": 150})
 
             changed = False
             # 列内容按分配高度收缩，保证最小窗口下不裁切、不出滚动条
@@ -862,24 +887,24 @@ class LanTransferApp:
         self.canvas.itemconfigure(self._wins["pub"], height=pub_h)
         self.canvas.itemconfigure(self._wins["recv"], height=recv_h)
 
-        self.canvas.coords(self._wins["info"], margin, content_top)
-        self.canvas.coords(self._wins["qr"], margin, content_top + info_h + gap)
-        self.canvas.coords(self._space_win, margin + left_w + gap, content_top)
-        self.canvas.coords(self._wins["pub"],
-                           margin + left_w + gap, content_top + space_h + gap)
+        self.canvas.coords(self._space_win, margin, content_top)
+        self.canvas.coords(self._wins["info"], margin, content_top + space_h + gap)
+        self.canvas.coords(self._wins["qr"], margin,
+                           content_top + space_h + gap + info_h + gap)
+        self.canvas.coords(self._wins["pub"], margin + left_w + gap, content_top)
         self.canvas.coords(self._wins["recv"],
-                           margin + left_w + gap, content_top + space_h + gap + pub_h + gap)
+                           margin + left_w + gap, content_top + pub_h + gap)
+        self.canvas.coords(self._queue_win, margin, content_top + avail + gap)
 
         self._sync_tree_scroll("pub")
         self._sync_tree_scroll("recv")
 
         # 记录卡片位置，供背景采样与染色使用
         self._card_rects = {
-            "info": (margin, content_top, left_w, info_h),
-            "qr": (margin, content_top + info_h + gap, left_w, qr_h),
-            "pub": (margin + left_w + gap, content_top + space_h + gap, right_w, pub_h),
-            "recv": (margin + left_w + gap,
-                     content_top + space_h + gap + pub_h + gap, right_w, recv_h),
+            "info": (margin, content_top + space_h + gap, left_w, info_h),
+            "qr": (margin, content_top + space_h + gap + info_h + gap, left_w, qr_h),
+            "pub": (margin + left_w + gap, content_top, right_w, pub_h),
+            "recv": (margin + left_w + gap, content_top + pub_h + gap, right_w, recv_h),
         }
         self._apply_card_tints()
         self._redraw_bg()
@@ -1706,11 +1731,24 @@ class LanTransferApp:
         return space
 
     def _sync_space_controls(self):
-        """分区增删改后同步接收下拉；发送固定用发布目录，不参与分区。"""
-        self.recv_space_combo.configure(values=self._space_names())
+        """同步左侧分区树；发送固定用发布目录，不参与分区。"""
+        names = self._space_names()
         space = self._current_space("recv")
-        if space is not None:
-            self.recv_space_combo.set(space["name"])
+        current_name = space["name"] if space else ""
+        self._space_tree_syncing = True
+        try:
+            if names != self._space_tree_names:
+                self._space_tree_names = list(names)
+                self.space_listbox.delete(0, "end")
+                for n in names:
+                    self.space_listbox.insert("end", n)
+            if current_name in names:
+                idx = names.index(current_name)
+                self.space_listbox.selection_clear(0, "end")
+                self.space_listbox.selection_set(idx)
+                self.space_listbox.see(idx)
+        finally:
+            self._space_tree_syncing = False
         self.recv_space_hint.config(
             text=tr.t("spaces_fallback") if lan_transfer.SPACES_FALLBACK_REASON else "")
         # 只读接收分区不允许删除
@@ -1730,6 +1768,33 @@ class LanTransferApp:
                 btn.config(state="normal", bg=btn._normal_bg, disabledforeground=MUTED)
             except tk.TclError:
                 pass
+
+    def _on_space_tree_select(self, _event=None):
+        """点选左侧分区树：切换接收目录。"""
+        if self._space_tree_syncing:
+            return
+        sel = self.space_listbox.curselection()
+        if not sel:
+            return
+        name = self.space_listbox.get(sel[0])
+        if name and name != self.recv_space_var.get():
+            self.recv_space_var.set(name)
+            self._refresh_all()
+
+    def _log_transfer(self, direction, name, size=0):
+        """记录一条传输动态到底部传输队列（仅在主线程调用）。"""
+        stamp = time.strftime("%H:%M:%S")
+        self._transfer_log.insert(0, (stamp, direction, name,
+                                      lan_transfer.human_size(size)))
+        del self._transfer_log[40:]
+        self._refresh_queue()
+
+    def _refresh_queue(self):
+        if not hasattr(self, "queue_tree"):
+            return
+        self.queue_tree.delete(*self.queue_tree.get_children())
+        for row in self._transfer_log[:8]:
+            self.queue_tree.insert("", "end", values=row)
 
     def _on_space_change(self, key):
         """切换分区：立刻按新分区的目录刷新列表。"""
@@ -2007,8 +2072,8 @@ class LanTransferApp:
     def _refresh_all(self):
         """刷新发送列表（固定发布目录）与接收列表（当前接收分区）。"""
         # 分区配置在服务启动时才加载，晚于界面构建；
-        # 所以每次刷新都重新同步下拉取值，避免下拉一直是空白
-        self.recv_space_combo.configure(values=self._space_names())
+        # 所以每次刷新都重新同步分区树，避免列表一直为空
+        self._sync_space_controls()
         recv_space = self._current_space("recv")
         before = (len(self.pub_tree.get_children()), len(self.recv_tree.get_children()))
         self._refresh_tree(self.pub_tree,
@@ -2020,6 +2085,12 @@ class LanTransferApp:
         # 历史文件仍保留在磁盘上，可用「打开文件夹」查看
         recv_files = [f for f in recv_files if f.get("mtime", 0) >= self._session_start]
         self._refresh_tree(self.recv_tree, recv_files)
+        # 新收到的文件记入底部传输队列（分区 + 文件名 + mtime 去重）
+        for f in recv_files:
+            key = ((recv_space or {}).get("name", ""), f["name"], f.get("mtime", 0))
+            if key not in self._seen_recv:
+                self._seen_recv.add(key)
+                self._log_transfer(tr.t("queue_recv"), f["name"], f.get("size", 0))
         after = (len(self.pub_tree.get_children()), len(self.recv_tree.get_children()))
         if before != after:
             # 文件数变化后按新数量重新分配列表可见行数
@@ -2100,6 +2171,9 @@ class LanTransferApp:
                             target, lan_transfer.unique_name(name, target))
                         shutil.copy2(path, dest)
                         count += 1
+                        self.root.after(0, lambda n=folder_name + "/" + name, d=dest:
+                                        self._log_transfer(tr.t("queue_send"), n,
+                                            os.path.getsize(d) if os.path.exists(d) else 0))
                     except Exception as exc:
                         errors.append("%s: %s" % (path, exc))
             self.root.after(0, lambda: self._folder_copy_done(folder_name, count, errors))
@@ -2131,6 +2205,9 @@ class LanTransferApp:
                                         lan_transfer.unique_name(name, target_dir))
                     shutil.copy2(p, dest)
                     count += 1
+                    self.root.after(0, lambda n=name, d=dest: self._log_transfer(
+                        tr.t("queue_send"), n,
+                        os.path.getsize(d) if os.path.exists(d) else 0))
                 except Exception as exc:
                     errors.append("%s: %s" % (p, exc))
             self.root.after(0, lambda: self._copy_done(count, errors, label))
